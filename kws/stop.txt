@@ -1,0 +1,13 @@
+OW1 K EY1 @ok
+OW2 K EY1 @ok
+OW0 K EY1 @ok
+D AH1 N @done
+j ié sh ù @结束
+t íng x ià @停下
+OW1 K EY2 @ok
+OW1 K EY0 @ok
+OW0 K EY0 @ok
+D AA1 N @done
+D AO1 N @done
+ōu k ēi @ok
+óu k ēi @ok

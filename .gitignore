@@ -1,0 +1,11 @@
+*
+!/.gitignore
+!/README.md
+!/build.sh
+!/main.swift
+!/Listener.swift
+!/engine.py
+!/Lumi.png
+!/kws/
+!/kws/lumi.txt
+!/kws/stop.txt
