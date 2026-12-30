@@ -9,7 +9,9 @@ final class Voice:NSView {
     var wake = -100.0, close = -100.0, volume=0.0
     var timer:Timer?, fast=false
     var origin=NSPoint.zero, down=NSPoint.zero, moved=false
-    var sound=NSSound(contentsOf:Bundle.main.url(forResource:"lumi",withExtension:"aiff")!,byReference:false)
+    let defaultSound=NSSound(contentsOf:Bundle.main.url(forResource:"lumi",withExtension:"aiff")!,byReference:false)
+    var sound:NSSound?
+    let cueURL=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/QwenDictation/Lumi.wav")
     var listener:Listener!
     func animate(_ active:Bool) {
         timer?.invalidate();fast=active
@@ -19,7 +21,10 @@ final class Voice:NSView {
         };RunLoop.main.add(t,forMode:.common);timer=t
     }
     var heard=false
-    func respond(){heard=false;bend=0;wake=now;close=Double.infinity;animate(true);sound?.volume=0.6;sound?.play()}
+    func respond(){heard=false;bend=0;wake=now;close=Double.infinity;animate(true)
+        sound=defaultSound
+        if FileManager.default.fileExists(atPath:cueURL.path),let custom=NSSound(contentsOf:cueURL,byReference:false),custom.duration>0,custom.duration<=0.65 {sound=custom}
+        sound?.volume=0.6;sound?.play()}
     var pending=0, bend=0.0, lastDraw=0.0
     override func draw(_ rect:NSRect){
         NSColor.clear.setFill();rect.fill(using:.copy)
@@ -28,12 +33,12 @@ final class Voice:NSView {
         paint(t,t-wake,t-close,volume)
     }
     func paint(_ t:Double,_ a:Double,_ end:Double,_ power:Double){
-        let pulse=0.5+0.5*sin(t*2.5),cx=bounds.midX
+        let pulse=0.5+0.5*sin(t*1.72),cx=bounds.midX
         let open=smooth((a-0.18)/0.34)*(1-smooth(end/0.42))
         let hop=a<0.34 ? 8*sin(.pi*min(1,a/0.34)) : 0
         let cy=bounds.midY+hop+2.1*sin(t*2.1)*(1-open)
         if open<1 {
-            let r=(7.3+1.5*pulse)*(1-0.72*open),alpha=1-open
+            let r=(9.6+3.4*pulse)*(1-0.72*open),alpha=1-open
             let shape=NSBezierPath(ovalIn:NSMakeRect(cx-r,cy-r,2*r,2*r))
             let rose=NSColor(srgbRed:0.97,green:0.51,blue:0.71,alpha:1)
             let blue=NSColor(srgbRed:0.30,green:0.69,blue:0.84,alpha:1)
@@ -46,8 +51,6 @@ final class Voice:NSView {
                 arc.lineWidth=1.25+0.38*sin(phase*2+t);tint[idx].blended(withFraction:phase-Double(idx),of:tint[idx+1])!.withAlphaComponent(alpha*0.95).setStroke();arc.stroke()
             }
             let shine=NSBezierPath();shine.appendArc(withCenter:NSPoint(x:cx,y:cy),radius:r-2,startAngle:103+10*sin(t*2),endAngle:155+10*sin(t*2));shine.lineCapStyle = .round; shine.lineWidth=1.45;NSColor.white.withAlphaComponent(alpha).setStroke();shine.stroke()
-            let star=NSBezierPath();let sx=cx+r+1.3,sy=cy+r*0.75,len=0.5+pulse*2.6
-            star.move(to:NSPoint(x:sx-len,y:sy));star.line(to:NSPoint(x:sx+len,y:sy));star.move(to:NSPoint(x:sx,y:sy-len));star.line(to:NSPoint(x:sx,y:sy+len));lilac.withAlphaComponent(alpha*0.85).setStroke();star.stroke()
             if listener != nil && !listener.running {NSColor.secondaryLabelColor.setFill();for dx in [-2.0,1.0]{NSBezierPath(roundedRect:NSMakeRect(cx+dx,cy-3,1.7,6),xRadius:0.8,yRadius:0.8).fill()}}
         }
         if open<0.01{return}
@@ -78,6 +81,7 @@ final class Voice:NSView {
         func add(_ title:String,_ sel:Selector){m.addItem(withTitle:title,action:sel,keyEquivalent:"").target=listener}
         add(listener.running ? "暂停监听" : "开启语音唤醒",#selector(Listener.toggle))
         if !AXIsProcessTrusted(){add("允许输入到光标…",#selector(Listener.access))}
+        if listener.awaiting {add("取消自动补写",#selector(Listener.cancelPick))}
         if !listener.text.isEmpty {add("复制上次听写",#selector(Listener.copyLast))}
         add("退出 Lumi",#selector(Listener.quit));NSMenu.popUpContextMenu(m,with:event,for:self)
     }

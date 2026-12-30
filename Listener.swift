@@ -22,6 +22,7 @@ final class Listener:NSObject {
     @objc func quit(){stop();NSApp.terminate(nil)}
     @objc func copyLast(){if !text.isEmpty {let b=NSPasteboard.general;b.clearContents();b.setString(text,forType:.string)}}
     func stop(){
+        stopPicking()
         permissionTimer?.invalidate();retry?.invalidate();waiting.removeAll();trusted=nil;dismissHint()
         if running {audio.stop();audio.inputNode.removeTap(onBus:0)}
         if let token=activity {ProcessInfo.processInfo.endActivity(token);activity=nil}
@@ -104,7 +105,7 @@ final class Listener:NSObject {
         let role=attr(el,kAXRoleAttribute) as? String ?? ""
         let sub=attr(el,kAXSubroleAttribute) as? String ?? ""
         guard !["secure","password"].contains(where:{(role+sub).localizedCaseInsensitiveContains($0)}),attr(el,kAXEnabledAttribute) as? Bool != false else{return nil}
-        let editable=attr(el,"AXEditable") as? Bool == true || attr(el,kAXSelectedTextRangeAttribute) != nil
+        let editable=attr(el,"AXEditable") as? Bool == true || (role=="AXGroup" && attr(el,kAXSelectedTextRangeAttribute) != nil)
         guard editable || ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role) else{return nil}
         return el
     }
@@ -114,6 +115,54 @@ final class Listener:NSObject {
         AXUIElementSetAttributeValue(app,"AXManualAccessibility" as CFString,kCFBooleanTrue)
         // Do not lock the transient element visible during wake-up.
         field=nil
+    }
+    var clickObserver:Any?, expiry:Timer?, awaiting=false, cancelled=false, generation=0, clickSerial=0
+    func stopPicking(){
+        if let observer=clickObserver {NSEvent.removeMonitor(observer)}
+        clickObserver=nil;expiry?.invalidate();expiry=nil;awaiting=false;generation+=1
+    }
+    @objc func cancelPick(){
+        stopPicking();cancelled=true;waiting.removeAll();dismissHint();status="右键可复制上次听写"
+    }
+    func startPicking(){
+        stopPicking();awaiting=true
+        let token=generation
+        clickObserver=NSEvent.addGlobalMonitorForEvents(matching:.leftMouseUp){[weak self] event in
+            guard let self=self,self.generation==token,let point=event.cgEvent?.location else{return}
+            self.clickSerial+=1
+            self.pick(point,token,self.clickSerial,0)
+        }
+    }
+    func pick(_ point:CGPoint,_ token:Int,_ serial:Int,_ attempt:Int){
+        guard awaiting,generation==token,serial==clickSerial,AXIsProcessTrusted(),
+              let app=NSWorkspace.shared.frontmostApplication,app.processIdentifier != ProcessInfo.processInfo.processIdentifier else{return}
+        if target != app.processIdentifier {target=app.processIdentifier;bind()}
+        if let el=focused(),containsClick(el,point),selection(el)?.length==0 {
+            field=el;stopPicking();dismissHint();misses=0;deadline=Date().addingTimeInterval(8)
+            status="Lumi · 已定位输入框";log("Bound after click");drain();return
+        }
+        if attempt<5 {DispatchQueue.main.asyncAfter(deadline:.now()+0.09){[weak self] in self?.pick(point,token,serial,attempt+1)}}
+    }
+    func containsClick(_ el:AXUIElement,_ p:CGPoint)->Bool {
+        var hit:AXUIElement?
+        AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),Float(p.x),Float(p.y),&hit)
+        for _ in 0..<8 {
+            guard let node=hit else{break}
+            if CFEqual(node,el){return true}
+            guard let parent=attr(node,kAXParentAttribute),CFGetTypeID(parent)==AXUIElementGetTypeID() else{break}
+            hit=(parent as! AXUIElement)
+        }
+        var origin=CGPoint.zero,size=CGSize.zero
+        guard let o=attr(el,kAXPositionAttribute),let z=attr(el,kAXSizeAttribute),
+              CFGetTypeID(o)==AXValueGetTypeID(),CFGetTypeID(z)==AXValueGetTypeID(),
+              AXValueGetValue(o as! AXValue,.cgPoint,&origin),AXValueGetValue(z as! AXValue,.cgSize,&size) else{return false}
+        return CGRect(origin:origin,size:size).contains(p)
+    }
+    func finishPickingLater(){
+        guard awaiting else{return}
+        if waiting.isEmpty {stopPicking();return}
+        show("已暂存 · 60 秒内点输入框补写")
+        expiry=Timer.scheduledTimer(withTimeInterval:60,repeats:false){[weak self] _ in self?.cancelPick()}
     }
     final class Phrase {
         var current="",sent="",final=false,anchor:Int?,failures=0,blocked=false,retryValue=""
@@ -147,7 +196,7 @@ final class Listener:NSObject {
     }
     func drain(){
         retry?.invalidate()
-        guard !busy,AXIsProcessTrusted() else{return}
+        guard !busy,!awaiting,!cancelled,AXIsProcessTrusted() else{return}
         while let first=waiting.first,first.final && (first.blocked || first.current==first.sent) {waiting.removeFirst()}
         guard let part=waiting.first,!part.blocked,part.current != part.sent,part.final || part.current != part.retryValue else{return}
         guard Date()<deadline else{part.blocked=true;misses=0;show("请回到原输入框 · 右键可复制本次听写");log("Delivery timeout");return}
@@ -267,9 +316,10 @@ final class Listener:NSObject {
             ready=true;checkTrust()
             permissionTimer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in self?.checkTrust()}
         case "wake":
-            previous="";previousEnd=nil;windowRef=nil;misses=0
+            stopPicking();cancelled=false;previous="";previousEnd=nil;windowRef=nil;misses=0
             view?.respond();retry?.invalidate();waiting.removeAll();committed="";text="";target=NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0;field=nil;checkTrust()
-            if trusted==true {dismissHint();status="Lumi · 正在听写";bind()}
+            if trusted==true {dismissHint();status="Lumi · 正在听写";bind();field=focused()}
+            if field==nil || (field.flatMap{selection($0)}?.length ?? 0)>0 {field=nil;startPicking()}
         case "speech":view?.heard=true
         case "decoding":view?.heard=true;view?.pending += 1
         case "decoded":if let v=view {v.pending=max(0,v.pending-1)}
@@ -277,11 +327,12 @@ final class Listener:NSObject {
         case "seal":
             if let last=waiting.last,!last.final {last.final=true;committed=text;drain()}
         case "draft","text":
+            if awaiting && waiting.isEmpty && trusted==true {show("正在听写 · 点输入框即可补写")}
             if waiting.last?.final != false {waiting.append(Phrase())}
             let part=waiting.last!;part.current=value;part.final=kind=="text"
             text=committed+value;if part.final {committed=text}
             if misses==0 {deadline=Date().addingTimeInterval(5)};checkTrust();drain()
-        case "end":view?.close=view?.now ?? 0;if waiting.isEmpty && trusted==true {status="说 Lumi 或 Hey Lumi 唤醒"}
+        case "end":finishPickingLater();view?.close=view?.now ?? 0;if waiting.isEmpty && trusted==true {status="说 Lumi 或 Hey Lumi 唤醒"}
         case "error":show("本地转写失败")
         default:break
         }
