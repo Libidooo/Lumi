@@ -1,5 +1,6 @@
 import Cocoa
 import AVFoundation
+import Carbon.HIToolbox
 final class Listener:NSObject {
     weak var view:Voice?
     var audio=AVAudioEngine(), process:Process?, running=false, text=""; var status="Lumi · 点击开启唤醒" { didSet {view?.toolTip=status} }
@@ -22,7 +23,7 @@ final class Listener:NSObject {
     @objc func quit(){stop();NSApp.terminate(nil)}
     @objc func copyLast(){if !text.isEmpty {let b=NSPasteboard.general;b.clearContents();b.setString(text,forType:.string)}}
     func stop(){
-        stopPicking()
+        clearPasteWindow();dictating=false;stopPicking()
         permissionTimer?.invalidate();retry?.invalidate();waiting.removeAll();trusted=nil;dismissHint()
         if running {audio.stop();audio.inputNode.removeTap(onBus:0)}
         if let token=activity {ProcessInfo.processInfo.endActivity(token);activity=nil}
@@ -105,7 +106,9 @@ final class Listener:NSObject {
         let role=attr(el,kAXRoleAttribute) as? String ?? ""
         let sub=attr(el,kAXSubroleAttribute) as? String ?? ""
         guard !["secure","password"].contains(where:{(role+sub).localizedCaseInsensitiveContains($0)}),attr(el,kAXEnabledAttribute) as? Bool != false else{return nil}
-        let editable=attr(el,"AXEditable") as? Bool == true || (role=="AXGroup" && attr(el,kAXSelectedTextRangeAttribute) != nil)
+        var writable=DarwinBoolean(false)
+        let canInsert=AXUIElementIsAttributeSettable(el,kAXSelectedTextAttribute as CFString,&writable) == .success && writable.boolValue
+        let editable=canInsert || attr(el,"AXEditable") as? Bool == true || (role=="AXGroup" && attr(el,kAXSelectedTextRangeAttribute) != nil)
         guard editable || ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role) else{return nil}
         return el
     }
@@ -113,8 +116,80 @@ final class Listener:NSObject {
         guard target>0,AXIsProcessTrusted() else{return}
         let app=AXUIElementCreateApplication(target);AXUIElementSetMessagingTimeout(app,0.25)
         AXUIElementSetAttributeValue(app,"AXManualAccessibility" as CFString,kCFBooleanTrue)
+        AXUIElementSetAttributeValue(app,"AXEnhancedUserInterface" as CFString,kCFBooleanTrue)
         // Do not lock the transient element visible during wake-up.
         field=nil
+    }
+    // Opaque editors cannot safely revise drafts. Use their own Paste command once per final phrase.
+    var pasteWindow:AXUIElement?, focusGuard:Any?
+    func clearPasteWindow(){
+        pasteWindow=nil
+        if let o=focusGuard {NSEvent.removeMonitor(o);focusGuard=nil}
+    }
+    func frontWindow(_ pid:pid_t)->AXUIElement? {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else{return nil}
+        let app=AXUIElementCreateApplication(pid);AXUIElementSetMessagingTimeout(app,0.18)
+        if let obj=attr(app,kAXFocusedUIElementAttribute),CFGetTypeID(obj)==AXUIElementGetTypeID(){
+            let e=obj as! AXUIElement
+            let role=(attr(e,kAXRoleAttribute) as? String ?? "")+(attr(e,kAXSubroleAttribute) as? String ?? "")
+            if role.lowercased().contains("secure") || role.lowercased().contains("password") || (selection(e)?.length ?? 0)>0 {return nil}
+        }
+        guard let obj=attr(app,kAXFocusedWindowAttribute),CFGetTypeID(obj)==AXUIElementGetTypeID() else{return nil}
+        return (obj as! AXUIElement)
+    }
+    func pasteItem(_ pid:pid_t)->AXUIElement? {
+        let app=AXUIElementCreateApplication(pid);AXUIElementSetMessagingTimeout(app,0.15)
+        guard let bar=attr(app,kAXMenuBarAttribute) else{return nil}
+        func children(_ o:CFTypeRef)->[AXUIElement] {
+            guard CFGetTypeID(o)==AXUIElementGetTypeID() else{return []}
+            return attr(o as! AXUIElement,kAXChildrenAttribute) as? [AXUIElement] ?? []
+        }
+        for edit in children(bar) where ["编辑","編輯","Edit"].contains(attr(edit,kAXTitleAttribute) as? String ?? "") {
+            for menu in children(edit) {for item in children(menu) {
+                if attr(item,kAXIdentifierAttribute) as? String == "paste:" || ["粘贴","貼上","Paste"].contains(attr(item,kAXTitleAttribute) as? String ?? ""){return item}
+            }}
+        };return nil
+    }
+    func bindWeChat()->Bool {
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier=="com.tencent.xinWeChat",
+              let w=frontWindow(target),pasteItem(target) != nil else{return false}
+        clearPasteWindow();pasteWindow=w;stopPicking();dismissHint();status="微信 · 定稿后粘贴";log("WeChat: final paste mode")
+        focusGuard=NSEvent.addGlobalMonitorForEvents(matching:.leftMouseDown){[weak self] _ in
+            guard let self=self,self.pasteWindow != nil else{return}
+            self.clearPasteWindow();self.field=nil
+            guard self.dictating || !self.waiting.isEmpty else{return}
+            self.startPicking()
+            if !self.dictating {self.finishPickingLater()}
+        };return true
+    }
+    var dictating=false
+    func pasteOnce(_ value:String,_ pid:pid_t,_ win:AXUIElement,manual:Bool){
+        let part=waiting.first
+        func valid()->Bool {
+            guard let current=self.frontWindow(pid),CFEqual(current,win) else{return false}
+            return manual || (self.pasteWindow === win && self.waiting.first === part)
+        }
+        func missed(){
+            if !manual {self.log("Paste unavailable; waiting for click");self.clearPasteWindow();self.startPicking();if !self.dictating {self.finishPickingLater()}}
+            self.show("请点输入框 · 右键可粘贴上次听写")
+        }
+        guard valid(),let restore=stagePaste(value,NSPasteboard.general,validate:valid) else{missed();return}
+        let item=pasteItem(pid)
+        guard valid() else{restore();missed();return}
+        if let item=item,attr(item,kAXEnabledAttribute) as? Bool == true,valid() {
+            guard AXUIElementPerformAction(item,kAXPressAction as CFString) == .success else{restore();missed();return}
+        } else if manual,let down=CGEvent(keyboardEventSource:nil,virtualKey:9,keyDown:true),let up=CGEvent(keyboardEventSource:nil,virtualKey:9,keyDown:false) {
+            for event in [down,up] {event.flags = .maskCommand;event.postToPid(pid)}
+        } else {restore();missed();return}
+        if !manual {waiting.removeFirst();if !dictating && waiting.isEmpty {clearPasteWindow()}}
+        busy=true;log("Paste requested; no replay");dismissHint()
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.38){restore();self.busy=false;self.drain()}
+    }
+    @objc func pasteLast(){
+        guard !busy,!dictating,!text.isEmpty,let pid=NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let win=frontWindow(pid) else{show("请结束听写并点入输入框");return}
+        cancelPick();clearPasteWindow();pasteOnce(text,pid,win,manual:true)
     }
     var clickObserver:Any?, expiry:Timer?, awaiting=false, cancelled=false, generation=0, clickSerial=0
     func stopPicking(){
@@ -137,10 +212,11 @@ final class Listener:NSObject {
         guard awaiting,generation==token,serial==clickSerial,AXIsProcessTrusted(),
               let app=NSWorkspace.shared.frontmostApplication,app.processIdentifier != ProcessInfo.processInfo.processIdentifier else{return}
         if target != app.processIdentifier {target=app.processIdentifier;bind()}
-        if let el=focused(),containsClick(el,point),selection(el)?.length==0 {
+        if let el=focused(),containsClick(el,point),(selection(el)?.length ?? 0)==0 {
             field=el;stopPicking();dismissHint();misses=0;deadline=Date().addingTimeInterval(8)
             status="Lumi · 已定位输入框";log("Bound after click");drain();return
         }
+        if attempt==2, focused()==nil,bindWeChat(){deadline=Date().addingTimeInterval(8);drain();return}
         if attempt<5 {DispatchQueue.main.asyncAfter(deadline:.now()+0.09){[weak self] in self?.pick(point,token,serial,attempt+1)}}
     }
     func containsClick(_ el:AXUIElement,_ p:CGPoint)->Bool {
@@ -196,10 +272,14 @@ final class Listener:NSObject {
     }
     func drain(){
         retry?.invalidate()
-        guard !busy,!awaiting,!cancelled,AXIsProcessTrusted() else{return}
+        guard !busy,!awaiting,!cancelled,AXIsProcessTrusted(),!IsSecureEventInputEnabled() else{return}
         while let first=waiting.first,first.final && (first.blocked || first.current==first.sent) {waiting.removeFirst()}
         guard let part=waiting.first,!part.blocked,part.current != part.sent,part.final || part.current != part.retryValue else{return}
         guard Date()<deadline else{part.blocked=true;misses=0;show("请回到原输入框 · 右键可复制本次听写");log("Delivery timeout");return}
+        if let win=pasteWindow {
+            if part.final {pasteOnce(part.current,target,win,manual:false)}
+            return
+        }
         let candidate=focused()
         guard let el=candidate,sameEditor(el) else{
             if misses==0 {log(NSWorkspace.shared.frontmostApplication?.processIdentifier != target ? "Application changed" : (candidate==nil ? "No editable focus" : "Editor changed"))}
@@ -316,14 +396,14 @@ final class Listener:NSObject {
             ready=true;checkTrust()
             permissionTimer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in self?.checkTrust()}
         case "wake":
-            stopPicking();cancelled=false;previous="";previousEnd=nil;windowRef=nil;misses=0
+            clearPasteWindow();dictating=true;stopPicking();cancelled=false;previous="";previousEnd=nil;windowRef=nil;misses=0
             view?.respond();retry?.invalidate();waiting.removeAll();committed="";text="";target=NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0;field=nil;checkTrust()
             if trusted==true {dismissHint();status="Lumi · 正在听写";bind();field=focused()}
-            if field==nil || (field.flatMap{selection($0)}?.length ?? 0)>0 {field=nil;startPicking()}
+            if (field==nil && !(trusted==true && bindWeChat())) || (field.flatMap{selection($0)}?.length ?? 0)>0 {field=nil;startPicking()}
         case "speech":view?.heard=true
         case "decoding":view?.heard=true;view?.pending += 1
         case "decoded":if let v=view {v.pending=max(0,v.pending-1)}
-        case "idle":break
+        case "idle":if value=="explicit" {view?.acknowledgeStop()}
         case "seal":
             if let last=waiting.last,!last.final {last.final=true;committed=text;drain()}
         case "draft","text":
@@ -332,7 +412,7 @@ final class Listener:NSObject {
             let part=waiting.last!;part.current=value;part.final=kind=="text"
             text=committed+value;if part.final {committed=text}
             if misses==0 {deadline=Date().addingTimeInterval(5)};checkTrust();drain()
-        case "end":finishPickingLater();view?.close=view?.now ?? 0;if waiting.isEmpty && trusted==true {status="说 Lumi 或 Hey Lumi 唤醒"}
+        case "end":dictating=false;if waiting.isEmpty {clearPasteWindow()};finishPickingLater();view?.close=view?.now ?? 0;if waiting.isEmpty && trusted==true {status="说 Lumi 或 Hey Lumi 唤醒"}
         case "error":show("本地转写失败")
         default:break
         }

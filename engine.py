@@ -122,6 +122,10 @@ def main():
             phrase.add(np.concatenate(frames),age)
         if silence>=finish:phrase.send(True)
         if manual.is_set() or halt.is_set() or silence>=500 or age>=15000:
+            explicit = manual.is_set() or halt.is_set()
             manual.clear()
-            phrase.send(True);flushing.set();active=False;s=kw.create_stream();emit('idle');jobs.put(None)
+            phrase.send(True);flushing.set();active=False;s=kw.create_stream()
+            if explicit:
+                block=36  # Ignore playback and a short echo tail before wake detection resumes.
+            emit('idle','explicit' if explicit else 'timeout');jobs.put(None)
 if __name__=='__main__': main()

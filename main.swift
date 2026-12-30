@@ -21,7 +21,15 @@ final class Voice:NSView {
         };RunLoop.main.add(t,forMode:.common);timer=t
     }
     var heard=false
-    func respond(){heard=false;bend=0;wake=now;close=Double.infinity;animate(true)
+    func acknowledgeStop(){
+        let url=cueURL.deletingLastPathComponent().appendingPathComponent("Lumi-stop.wav")
+        let source=FileManager.default.fileExists(atPath:url.path) ? url : Bundle.main.url(forResource:"Lumi-stop",withExtension:"wav")
+        guard let source=source,let cue=NSSound(contentsOf:source,byReference:false),cue.duration>0,cue.duration<=0.65 else{return}
+        sound?.stop();sound=cue;cue.volume=0.52;cue.play()
+    }
+    func respond(){
+        sound?.stop()
+        heard=false;bend=0;wake=now;close=Double.infinity;animate(true)
         sound=defaultSound
         if FileManager.default.fileExists(atPath:cueURL.path),let custom=NSSound(contentsOf:cueURL,byReference:false),custom.duration>0,custom.duration<=0.65 {sound=custom}
         sound?.volume=0.6;sound?.play()}
@@ -56,11 +64,11 @@ final class Voice:NSView {
         if open<0.01{return}
         let f=smooth(bend)
         for i in 0..<13 {
-            let x=Double(i-6),d=abs(x),u=6.4*a-x*0.72
+            let x=Double(i-6),d=abs(x),u=2.6*a+3.8*min(a,0.55)-x*0.72
             let beat=exp(-pow((a-0.46-d*0.035)/0.16,2))
-            let wave=0.52+0.48*sin(u+1.6*sin(a*3.3+x*0.46))
+            let wave=0.52+0.48*sin(u+1.6*sin(1.4*a+1.9*min(a,0.55)+x*0.46))
             let energy=min(1,beat*0.8+power*(0.2+0.8*wave)*(0.79+0.21*cos(x*0.5+a*2)))
-            let glint=pow(0.5+0.5*cos(x*0.42-t*6),3)
+            let glint=pow(0.5+0.5*cos(x*0.42-t*2.1),3)
             let w=2.4,h=w+open*((1-f)*(1.6+energy*16)+f*(1+glint*2.7+energy*5.5)),warm=min(3.99,0.22+0.39*wave+energy*4.4+f*glint*3.4)
             let k=Int(warm);let color=colors[k].blended(withFraction:warm-Double(k),of:colors[k+1])!
             let angle=x*0.421*f, radius=4.4/max(0.00001,0.421*f)
@@ -82,7 +90,7 @@ final class Voice:NSView {
         add(listener.running ? "暂停监听" : "开启语音唤醒",#selector(Listener.toggle))
         if !AXIsProcessTrusted(){add("允许输入到光标…",#selector(Listener.access))}
         if listener.awaiting {add("取消自动补写",#selector(Listener.cancelPick))}
-        if !listener.text.isEmpty {add("复制上次听写",#selector(Listener.copyLast))}
+        if !listener.text.isEmpty {add("粘贴上次听写到当前窗口",#selector(Listener.pasteLast));add("复制上次听写",#selector(Listener.copyLast))}
         add("退出 Lumi",#selector(Listener.quit));NSMenu.popUpContextMenu(m,with:event,for:self)
     }
 }
